@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests Python
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Dependances
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r requirements-dev.txt
+      - name: Tests
+        run: .venv/bin/pytest -q
+
+  infra:
+    name: Terraform
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v4
+      - name: Cle SSH jetable (validate lit le fichier de cle publique)
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519_azure_lab
+      - name: Format
+        run: terraform -chdir=infra fmt -check -recursive
+      - name: Init sans backend
+        run: terraform -chdir=infra init -backend=false -input=false
+      - name: Validate
+        run: terraform -chdir=infra validate
+
+  ansible:
+    name: Ansible
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Installer Ansible
+        run: |
+          python3 -m venv .ansible-venv
+          .ansible-venv/bin/pip install ansible-core==2.22.1
+          .ansible-venv/bin/ansible-galaxy collection install community.postgresql
+      - name: Verification de syntaxe
+        working-directory: ansible
+        run: ../.ansible-venv/bin/ansible-playbook --syntax-check site.yml
+
+  scripts:
+    name: Scripts shell
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: ShellCheck
+        run: shellcheck -S warning scripts/*.sh
