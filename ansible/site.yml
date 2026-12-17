@@ -1,0 +1,46 @@
+---
+- name: Serveur web et base de donnees
+  hosts: web
+  become: true
+
+  tasks:
+    - name: Installer les paquets
+      ansible.builtin.apt:
+        name:
+          - nginx
+          - postgresql
+          - python3-psycopg2
+          - python3-venv
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Nginx demarre et actif au boot
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: PostgreSQL demarre et actif au boot
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Installer acl (necessaire pour become_user postgres)
+      ansible.builtin.apt:
+        name: acl
+        state: present
+
+    - name: Utilisateur PostgreSQL de l'application
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+      become_user: postgres
+      no_log: true
+
+    - name: Base de donnees de l'application
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ db_user }}"
+      become_user: postgres

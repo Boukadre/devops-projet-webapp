@@ -1,0 +1,4 @@
+---
+db_name: webapp
+db_user: webapp
+db_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/.secrets/db_password length=32 chars=ascii_letters,digits') }}"
