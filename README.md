@@ -93,6 +93,15 @@ Permissions du jeton limitées à la lecture. Les dépendances Python directes s
 | Mise à jour pendant 45 requêtes continues | 45 réponses `200`, aucune erreur |
 | Base depuis Internet / depuis le LB / depuis une VM app | Bloquée / bloquée / autorisée |
 
+## Preuves (captures Azure et tests)
+
+![Topologie Azure](docs/captures/fig1-topologie.png)
+![Ressources du groupe](docs/captures/fig2-groupe-ressources.png)
+![IP publiques](docs/captures/fig3-ip-publiques.png)
+![vm-db sans IP publique](docs/captures/fig4-vm-db-reseau.png)
+![Regles NSG](docs/captures/fig5-nsg-regles.png)
+![Tests load balancing et isolation](docs/captures/fig6-tests-terminal.png)
+
 ## Limites connues
 
 - **CD non déclenché par GitHub** : le rôle sur l'abonnement est *Contributor*, qui ne peut pas attribuer de rôle, donc pas d'authentification OIDC pour GitHub. Le SSH étant limité à l'IP de l'admin, un runner GitHub ne peut pas joindre le LB. Le déploiement est donc automatisé de bout en bout par `deploy.sh`, lancé par l'admin. Piste : runner auto-hébergé sur une VM dédiée du réseau privé.
