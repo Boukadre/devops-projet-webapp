@@ -1,9 +1,9 @@
 output "public_ip" {
-  description = "IP publique de la VM"
+  description = "IP publique du load balancer"
   value       = azurerm_public_ip.pip.ip_address
 }
 
-output "ssh_command" {
-  description = "Commande de connexion SSH"
-  value       = "ssh azureuser@${azurerm_public_ip.pip.ip_address}"
+output "private_ips" {
+  description = "IP privees des VM"
+  value       = local.vms
 }
