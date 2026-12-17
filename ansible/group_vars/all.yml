@@ -2,3 +2,6 @@
 db_name: webapp
 db_user: webapp
 db_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/.secrets/db_password length=32 chars=ascii_letters,digits') }}"
+db_host: "{{ hostvars[groups['db'][0]].ansible_host }}"
+app_dir: /opt/webapp
+app_version: "1.0.0"

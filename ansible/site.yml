@@ -1,36 +1,51 @@
 ---
-- name: Serveur web et base de donnees
-  hosts: web
+- name: Attendre que toutes les VM soient joignables
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Connexion SSH disponible
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+- name: Base de donnees
+  hosts: db
   become: true
+  vars:
+    mig_dir: /opt/webapp-migrations
 
   tasks:
-    - name: Installer les paquets
+    - name: Installer PostgreSQL et les prerequis
       ansible.builtin.apt:
         name:
-          - nginx
           - postgresql
           - python3-psycopg2
-          - python3-venv
+          - acl
         state: present
         update_cache: true
         cache_valid_time: 3600
 
-    - name: Nginx demarre et actif au boot
-      ansible.builtin.service:
-        name: nginx
-        state: started
-        enabled: true
+    - name: PostgreSQL ecoute sur l'IP privee en plus de localhost
+      ansible.builtin.copy:
+        dest: /etc/postgresql/16/main/conf.d/10-reseau.conf
+        owner: postgres
+        group: postgres
+        mode: "0644"
+        content: |
+          listen_addresses = '127.0.0.1,{{ ansible_host }}'
+      notify: Redemarrer postgresql
+
+    - name: Autoriser uniquement les serveurs applicatifs
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/16/main/pg_hba.conf
+        line: "host {{ db_name }} {{ db_user }} {{ hostvars[item].ansible_host }}/32 scram-sha-256"
+      loop: "{{ groups['app'] }}"
+      notify: Recharger postgresql
 
     - name: PostgreSQL demarre et actif au boot
       ansible.builtin.service:
         name: postgresql
         state: started
         enabled: true
-
-    - name: Installer acl (necessaire pour become_user postgres)
-      ansible.builtin.apt:
-        name: acl
-        state: present
 
     - name: Utilisateur PostgreSQL de l'application
       community.postgresql.postgresql_user:
@@ -45,14 +60,69 @@
         owner: "{{ db_user }}"
       become_user: postgres
 
-- name: Application web
-  hosts: web
+    - name: Dossier des migrations
+      ansible.builtin.file:
+        path: "{{ mig_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Migrations SQL sur le serveur
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../db/migrations/"
+        dest: "{{ mig_dir }}/"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Appliquer les migrations manquantes
+      ansible.builtin.shell: |
+        set -e
+        PSQL="psql -h 127.0.0.1 -U {{ db_user }} -d {{ db_name }} -v ON_ERROR_STOP=1 -q"
+        $PSQL -c "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())" 2>/dev/null
+        f="{{ item | basename }}"
+        if $PSQL -tA -c "SELECT 1 FROM schema_migrations WHERE name='$f'" | grep -q 1; then
+          echo skipped
+        else
+          $PSQL --single-transaction -f "{{ mig_dir }}/$f" -c "INSERT INTO schema_migrations(name) VALUES ('$f')"
+          echo applied
+        fi
+      args:
+        executable: /bin/bash
+      environment:
+        PGPASSWORD: "{{ db_password }}"
+      loop: "{{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../db/migrations/*.sql', wantlist=True) | sort }}"
+      register: migrations
+      changed_when: "'applied' in migrations.stdout"
+      no_log: true
+
+  handlers:
+    - name: Redemarrer postgresql
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
+
+    - name: Recharger postgresql
+      ansible.builtin.service:
+        name: postgresql
+        state: reloaded
+
+- name: Serveurs applicatifs (mise a jour une VM a la fois)
+  hosts: app
   become: true
-  vars:
-    app_dir: /opt/webapp
-    app_version: "1.0.0"
+  serial: 1
 
   tasks:
+    - name: Installer nginx et python3-venv
+      ansible.builtin.apt:
+        name:
+          - nginx
+          - python3-venv
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
     - name: Utilisateur systeme de l'application
       ansible.builtin.user:
         name: webapp
@@ -99,7 +169,7 @@
       ansible.builtin.copy:
         dest: /etc/webapp.env
         content: |
-          DATABASE_URL=postgresql://{{ db_user }}:{{ db_password }}@127.0.0.1:5432/{{ db_name }}
+          DATABASE_URL=postgresql://{{ db_user }}:{{ db_password }}@{{ db_host }}:5432/{{ db_name }}
           APP_ENV=prod
           APP_VERSION={{ app_version }}
         owner: root
@@ -107,35 +177,6 @@
         mode: "0640"
       no_log: true
       notify: Redemarrer webapp
-
-    - name: Migrations SQL sur le serveur
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../db/migrations/"
-        dest: "{{ app_dir }}/migrations/"
-        owner: root
-        group: root
-        mode: "0644"
-
-    - name: Appliquer les migrations manquantes
-      ansible.builtin.shell: |
-        set -e
-        PSQL="psql -h 127.0.0.1 -U {{ db_user }} -d {{ db_name }} -v ON_ERROR_STOP=1 -q"
-        $PSQL -c "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())" 2>/dev/null
-        f="{{ item | basename }}"
-        if $PSQL -tA -c "SELECT 1 FROM schema_migrations WHERE name='$f'" | grep -q 1; then
-          echo skipped
-        else
-          $PSQL --single-transaction -f "{{ app_dir }}/migrations/$f" -c "INSERT INTO schema_migrations(name) VALUES ('$f')"
-          echo applied
-        fi
-      args:
-        executable: /bin/bash
-      environment:
-        PGPASSWORD: "{{ db_password }}"
-      loop: "{{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../db/migrations/*.sql', wantlist=True) | sort }}"
-      register: migrations
-      changed_when: "'applied' in migrations.stdout"
-      no_log: true
 
     - name: Service systemd
       ansible.builtin.copy:
@@ -146,7 +187,7 @@
         content: |
           [Unit]
           Description=API webapp (uvicorn)
-          After=network.target postgresql.service
+          After=network.target
 
           [Service]
           User=webapp
@@ -171,19 +212,7 @@
         enabled: true
         daemon_reload: true
 
-  handlers:
-    - name: Redemarrer webapp
-      ansible.builtin.systemd:
-        name: webapp
-        state: restarted
-        daemon_reload: true
-
-- name: Reverse proxy nginx
-  hosts: web
-  become: true
-
-  tasks:
-    - name: Configuration du site
+    - name: Configuration nginx locale
       ansible.builtin.copy:
         dest: /etc/nginx/sites-available/webapp
         owner: root
@@ -194,13 +223,13 @@
               listen 80 default_server;
               server_name _;
               server_tokens off;
+              add_header X-Served-By {{ inventory_hostname }} always;
 
               location / {
                   proxy_pass http://127.0.0.1:8000;
                   proxy_set_header Host $host;
                   proxy_set_header X-Real-IP $remote_addr;
                   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                  proxy_set_header X-Forwarded-Proto $scheme;
               }
           }
       notify: Recharger nginx
@@ -221,6 +250,87 @@
     - name: Verifier la syntaxe nginx
       ansible.builtin.command: nginx -t
       changed_when: false
+
+    - name: Nginx actif au boot
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Redemarrer webapp
+      ansible.builtin.systemd:
+        name: webapp
+        state: restarted
+        daemon_reload: true
+
+    - name: Recharger nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+
+- name: Load balancer
+  hosts: lb
+  become: true
+
+  tasks:
+    - name: Installer nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Configuration du load balancer
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/webapp
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          upstream webapp {
+          {% for h in groups['app'] %}
+              server {{ hostvars[h].ansible_host }}:80 max_fails=2 fail_timeout=10s;
+          {% endfor %}
+          }
+
+          server {
+              listen 80 default_server;
+              server_name _;
+              server_tokens off;
+
+              location / {
+                  proxy_pass http://webapp;
+                  proxy_next_upstream error timeout http_502 http_503;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              }
+          }
+      notify: Recharger nginx
+
+    - name: Activer le site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/webapp
+        dest: /etc/nginx/sites-enabled/webapp
+        state: link
+      notify: Recharger nginx
+
+    - name: Desactiver le site par defaut
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Recharger nginx
+
+    - name: Verifier la syntaxe nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Nginx actif au boot
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
 
   handlers:
     - name: Recharger nginx
