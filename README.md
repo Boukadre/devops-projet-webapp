@@ -29,7 +29,7 @@ Région `francecentral`, 4 VM `Standard_B1s` sous Ubuntu 24.04.
 | 0 | VM avec application et base, accessible depuis Internet | API accessible sur le port 80. **La base n'est jamais exposée** (voir Sécurité) |
 | 1 | Mises à jour automatisées avec Ansible | `ansible/site.yml`, idempotent. Mise à jour d'une VM à la fois (`serial: 1`) |
 | 2 | Terraform + Ansible, déploiement en une commande | `./scripts/deploy.sh` (environ 7 min depuis un compte vide) |
-| 3 | 1 LB, 2 VM applicatives, une base commune | Architecture ci-dessus, 14 ressources Azure |
+| 3 | 1 LB, 2 VM applicatives, une base commune | Architecture ci-dessus, 14 objets gérés par Terraform |
 | 4 | Pipeline CI/CD | **CI** : GitHub Actions, 5 jobs. **CD** : voir « Limites » |
 
 ## Démarrage
@@ -86,7 +86,7 @@ Permissions du jeton limitées à la lecture. Les dépendances Python directes s
 
 | Test | Résultat |
 |---|---|
-| Déploiement depuis un compte vide | 14 ressources, environ 7 min, sans intervention |
+| Déploiement depuis un compte vide | 14 objets Terraform, environ 7 min, sans intervention |
 | Second `deploy.sh` sur l'infra existante | Terraform sans changement, Ansible `changed=0` (idempotent) |
 | Répartition de charge | L'en-tête `X-Served-By` alterne entre `vm-app-1` et `vm-app-2` |
 | Panne d'un serveur applicatif | 8 requêtes sur 8 en `200`, le LB rejoue sur l'autre serveur |
