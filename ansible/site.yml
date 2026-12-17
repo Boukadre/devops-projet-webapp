@@ -44,3 +44,136 @@
         name: "{{ db_name }}"
         owner: "{{ db_user }}"
       become_user: postgres
+
+- name: Application web
+  hosts: web
+  become: true
+  vars:
+    app_dir: /opt/webapp
+    app_version: "1.0.0"
+
+  tasks:
+    - name: Utilisateur systeme de l'application
+      ansible.builtin.user:
+        name: webapp
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ app_dir }}"
+        create_home: false
+
+    - name: Dossier de l'application (code propriete de root)
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Code de l'application
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../app/"
+        dest: "{{ app_dir }}/app/"
+        owner: root
+        group: root
+        mode: "0644"
+        directory_mode: "0755"
+      notify: Redemarrer webapp
+
+    - name: Fichier des dependances
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../requirements.txt"
+        dest: "{{ app_dir }}/requirements.txt"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Redemarrer webapp
+
+    - name: Environnement virtuel et dependances
+      ansible.builtin.pip:
+        requirements: "{{ app_dir }}/requirements.txt"
+        virtualenv: "{{ app_dir }}/venv"
+        virtualenv_command: python3 -m venv
+      notify: Redemarrer webapp
+
+    - name: Fichier de configuration (secrets)
+      ansible.builtin.copy:
+        dest: /etc/webapp.env
+        content: |
+          DATABASE_URL=postgresql://{{ db_user }}:{{ db_password }}@127.0.0.1:5432/{{ db_name }}
+          APP_ENV=prod
+          APP_VERSION={{ app_version }}
+        owner: root
+        group: webapp
+        mode: "0640"
+      no_log: true
+      notify: Redemarrer webapp
+
+    - name: Migrations SQL sur le serveur
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../db/migrations/"
+        dest: "{{ app_dir }}/migrations/"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Appliquer les migrations manquantes
+      ansible.builtin.shell: |
+        set -e
+        PSQL="psql -h 127.0.0.1 -U {{ db_user }} -d {{ db_name }} -v ON_ERROR_STOP=1 -q"
+        $PSQL -c "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())" 2>/dev/null
+        f="{{ item | basename }}"
+        if $PSQL -tA -c "SELECT 1 FROM schema_migrations WHERE name='$f'" | grep -q 1; then
+          echo skipped
+        else
+          $PSQL --single-transaction -f "{{ app_dir }}/migrations/$f" -c "INSERT INTO schema_migrations(name) VALUES ('$f')"
+          echo applied
+        fi
+      args:
+        executable: /bin/bash
+      environment:
+        PGPASSWORD: "{{ db_password }}"
+      loop: "{{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../db/migrations/*.sql', wantlist=True) | sort }}"
+      register: migrations
+      changed_when: "'applied' in migrations.stdout"
+      no_log: true
+
+    - name: Service systemd
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/webapp.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=API webapp (uvicorn)
+          After=network.target postgresql.service
+
+          [Service]
+          User=webapp
+          Group=webapp
+          WorkingDirectory={{ app_dir }}
+          EnvironmentFile=/etc/webapp.env
+          ExecStart={{ app_dir }}/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+          Restart=on-failure
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Redemarrer webapp
+
+    - name: Service webapp actif au boot
+      ansible.builtin.systemd:
+        name: webapp
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Redemarrer webapp
+      ansible.builtin.systemd:
+        name: webapp
+        state: restarted
+        daemon_reload: true
