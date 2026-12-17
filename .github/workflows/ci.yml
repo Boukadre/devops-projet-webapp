@@ -50,7 +50,7 @@ jobs:
       - name: Installer Ansible
         run: |
           python3 -m venv .ansible-venv
-          .ansible-venv/bin/pip install ansible-core==2.22.1
+          .ansible-venv/bin/pip install "ansible-core>=2.20,<2.22"
           .ansible-venv/bin/ansible-galaxy collection install community.postgresql
       - name: Verification de syntaxe
         working-directory: ansible
