@@ -1,5 +1,7 @@
 # Projet DevOps 1 : application web sur Azure
 
+> **Présentation du projet :** [docs/presentation.pdf](docs/presentation.pdf)
+
 API web **FastAPI + PostgreSQL** déployée sur Azure avec **Terraform** et **Ansible**, derrière un **load balancer**, en **une seule commande**. Les 5 niveaux du sujet (0 à 4) sont réalisés, CI/CD comprise.
 
 ## Architecture
