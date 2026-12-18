@@ -1,0 +1,173 @@
+---
+# Installe le runner GitHub auto-heberge sur vm-ops (CD depuis l'interieur du VNet).
+# Usage : ansible-playbook runner.yml -e runner_version=X -e runner_sha256=Y -e runner_token=Z
+
+- name: vm-ops - utilisateur, outils et cle de deploiement
+  hosts: ops
+  become: true
+  tasks:
+    - name: Paquets
+      ansible.builtin.apt:
+        name: [python3-venv, git, acl, curl, tar]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Utilisateur runner (sans sudo)
+      ansible.builtin.user:
+        name: runner
+        shell: /bin/bash
+        create_home: true
+
+    - name: Ansible pour le runner
+      ansible.builtin.pip:
+        name: "ansible-core>=2.20,<2.22"
+        virtualenv: /opt/ansible-venv
+        virtualenv_command: python3 -m venv
+
+    - name: Collection community.postgresql
+      ansible.builtin.command: /opt/ansible-venv/bin/ansible-galaxy collection install community.postgresql
+      args:
+        creates: /home/runner/.ansible/collections/ansible_collections/community/postgresql
+      become_user: runner
+
+    - name: Dossier .ssh du runner
+      ansible.builtin.file:
+        path: /home/runner/.ssh
+        state: directory
+        owner: runner
+        group: runner
+        mode: "0700"
+
+    - name: Cle SSH de deploiement
+      ansible.builtin.command: ssh-keygen -q -t ed25519 -N "" -C runner@vm-ops -f /home/runner/.ssh/id_ed25519
+      args:
+        creates: /home/runner/.ssh/id_ed25519
+      become_user: runner
+
+    - name: Lire la cle publique
+      ansible.builtin.slurp:
+        src: /home/runner/.ssh/id_ed25519.pub
+      register: runner_pub
+
+- name: Autoriser la cle du runner (uniquement depuis vm-ops)
+  hosts: lb:app:db
+  become: true
+  tasks:
+    - name: authorized_keys de azureuser
+      ansible.builtin.lineinfile:
+        path: /home/azureuser/.ssh/authorized_keys
+        line: 'from="{{ hostvars[groups[''ops''][0]].ansible_host }}" {{ hostvars[groups[''ops''][0]].runner_pub.content | b64decode | trim }}'
+        owner: azureuser
+        group: azureuser
+        mode: "0600"
+
+- name: vm-ops - secrets locaux, inventaire et service runner
+  hosts: ops
+  become: true
+  vars:
+    runner_dir: /home/runner/actions-runner
+    repo_url: https://github.com/Boukadre/devops-projet-webapp
+  tasks:
+    - name: Dossier de deploiement
+      ansible.builtin.file:
+        path: /home/runner/.deploy
+        state: directory
+        owner: runner
+        group: runner
+        mode: "0700"
+
+    - name: Mot de passe de la base (reste sur la VM, jamais dans GitHub)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/.secrets/db_password"
+        dest: /home/runner/.deploy/db_password
+        owner: runner
+        group: runner
+        mode: "0600"
+      no_log: true
+
+    - name: Inventaire en IP privees
+      ansible.builtin.copy:
+        dest: /home/runner/.deploy/inventory.ini
+        owner: runner
+        group: runner
+        mode: "0600"
+        content: |
+          {% for g in ['lb', 'app', 'db'] %}
+          [{{ g }}]
+          {% for h in groups[g] %}
+          {{ h }} ansible_host={{ hostvars[h].private_ip | default(hostvars[h].ansible_host) }}
+          {% endfor %}
+
+          {% endfor %}
+          [all:vars]
+          ansible_user=azureuser
+          ansible_ssh_private_key_file=/home/runner/.ssh/id_ed25519
+          ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new'
+
+    - name: Runner deja configure ?
+      ansible.builtin.stat:
+        path: "{{ runner_dir }}/.runner"
+      register: runner_cfg
+
+    - name: Parametres obligatoires pour une premiere installation
+      ansible.builtin.assert:
+        that: [runner_version is defined, runner_sha256 is defined, runner_token is defined]
+        fail_msg: "Passe runner_version, runner_sha256 et runner_token avec -e"
+      when: not runner_cfg.stat.exists
+
+    - name: Installation du runner
+      when: not runner_cfg.stat.exists
+      block:
+        - name: Dossier du runner
+          ansible.builtin.file:
+            path: "{{ runner_dir }}"
+            state: directory
+            owner: runner
+            group: runner
+            mode: "0755"
+
+        - name: Telecharger le runner (somme SHA-256 verifiee)
+          ansible.builtin.get_url:
+            url: "https://github.com/actions/runner/releases/download/v{{ runner_version }}/actions-runner-linux-x64-{{ runner_version }}.tar.gz"
+            dest: "{{ runner_dir }}/runner.tar.gz"
+            checksum: "sha256:{{ runner_sha256 }}"
+            owner: runner
+            group: runner
+            mode: "0644"
+
+        - name: Extraire
+          ansible.builtin.unarchive:
+            src: "{{ runner_dir }}/runner.tar.gz"
+            dest: "{{ runner_dir }}"
+            remote_src: true
+            owner: runner
+            group: runner
+
+        - name: Dependances systeme du runner
+          ansible.builtin.command: ./bin/installdependencies.sh
+          args:
+            chdir: "{{ runner_dir }}"
+          changed_when: true
+
+        - name: Enregistrer le runner aupres de GitHub
+          ansible.builtin.command: >-
+            ./config.sh --unattended --url {{ repo_url }} --token {{ runner_token }}
+            --name vm-ops --labels azure-vnet --work _work --replace
+          args:
+            chdir: "{{ runner_dir }}"
+            creates: "{{ runner_dir }}/.runner"
+          become_user: runner
+          no_log: true
+
+        - name: Installer le service systemd
+          ansible.builtin.command: ./svc.sh install runner
+          args:
+            chdir: "{{ runner_dir }}"
+            creates: "{{ runner_dir }}/.service"
+
+    - name: Service runner demarre
+      ansible.builtin.command: ./svc.sh start
+      args:
+        chdir: "{{ runner_dir }}"
+      changed_when: false

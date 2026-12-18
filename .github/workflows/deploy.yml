@@ -1,0 +1,50 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploiement Azure (Ansible)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: [self-hosted, linux, azure-vnet]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Secret de la base (copie locale depuis vm-ops)
+        run: install -D -m 600 ~/.deploy/db_password ansible/.secrets/db_password
+
+      - name: Ansible (une VM applicative a la fois)
+        working-directory: ansible
+        run: /opt/ansible-venv/bin/ansible-playbook -i ~/.deploy/inventory.ini site.yml
+
+      - name: Test de bout en bout
+        run: |
+          set -euo pipefail
+          curl -fsS http://10.10.1.10/info; echo
+          n=$(for i in 1 2 3 4 5 6; do curl -fsS -D - -o /dev/null http://10.10.1.10/health | grep -i '^x-served-by'; done | sort -u | wc -l)
+          echo "serveurs applicatifs actifs : $n"
+          test "$n" -eq 2
+
+      - name: Nettoyage du secret
+        if: always()
+        run: rm -rf ansible/.secrets

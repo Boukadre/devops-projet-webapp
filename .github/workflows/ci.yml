@@ -54,7 +54,7 @@ jobs:
           .ansible-venv/bin/ansible-galaxy collection install community.postgresql
       - name: Verification de syntaxe
         working-directory: ansible
-        run: ../.ansible-venv/bin/ansible-playbook --syntax-check site.yml
+        run: ../.ansible-venv/bin/ansible-playbook --syntax-check site.yml runner.yml
 
   scripts:
     name: Scripts shell

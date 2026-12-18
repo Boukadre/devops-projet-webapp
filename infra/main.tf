@@ -16,12 +16,14 @@ locals {
   lb_ip   = "10.10.1.10"
   app_ips = ["10.10.1.21", "10.10.1.22"]
   db_ip   = "10.10.1.30"
+  ops_ip  = "10.10.1.40"
 
   vms = {
     "lb"    = local.lb_ip
     "app-1" = local.app_ips[0]
     "app-2" = local.app_ips[1]
     "db"    = local.db_ip
+    "ops"   = local.ops_ip
   }
 }
 
@@ -94,7 +96,7 @@ resource "azurerm_network_security_group" "nsg" {
     source_port_range            = "*"
     destination_port_range       = "22"
     source_address_prefix        = local.lb_ip
-    destination_address_prefixes = concat(local.app_ips, [local.db_ip])
+    destination_address_prefixes = concat(local.app_ips, [local.db_ip, local.ops_ip])
   }
 
   security_rule {
@@ -119,6 +121,30 @@ resource "azurerm_network_security_group" "nsg" {
     destination_port_range     = "5432"
     source_address_prefixes    = local.app_ips
     destination_address_prefix = local.db_ip
+  }
+
+  security_rule {
+    name                         = "ssh-ops-vers-interne"
+    priority                     = 150
+    direction                    = "Inbound"
+    access                       = "Allow"
+    protocol                     = "Tcp"
+    source_port_range            = "*"
+    destination_port_range       = "22"
+    source_address_prefix        = local.ops_ip
+    destination_address_prefixes = concat([local.lb_ip], local.app_ips, [local.db_ip])
+  }
+
+  security_rule {
+    name                       = "http-ops-vers-lb"
+    priority                   = 160
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "80"
+    source_address_prefix      = local.ops_ip
+    destination_address_prefix = local.lb_ip
   }
 
   security_rule {
