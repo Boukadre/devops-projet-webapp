@@ -1,6 +1,6 @@
 # Projet DevOps 1 : application web sur Azure
 
-API web **FastAPI + PostgreSQL** déployée sur Azure avec **Terraform** et **Ansible**, derrière un **load balancer**, en **une seule commande**. Niveaux 0 à 3 du sujet réalisés, niveau 4 réalisé pour la CI.
+API web **FastAPI + PostgreSQL** déployée sur Azure avec **Terraform** et **Ansible**, derrière un **load balancer**, en **une seule commande**. Les 5 niveaux du sujet (0 à 4) sont réalisés, CI/CD comprise.
 
 ## Architecture
 
@@ -20,7 +20,7 @@ flowchart LR
 | `vm-app-1`, `vm-app-2` | nginx + API uvicorn (service systemd) | Aucune IP publique, port 80 depuis le LB seulement |
 | `vm-db` | PostgreSQL 16 | Aucune IP publique, port 5432 depuis les 2 VM app seulement |
 
-Région `francecentral`, 4 VM `Standard_B1s` sous Ubuntu 24.04.
+Région `francecentral`, 5 VM `Standard_B1s` sous Ubuntu 24.04 : 4 pour le service web, 1 pour le runner CD `vm-ops`.
 
 ## Niveaux du sujet
 
@@ -29,8 +29,8 @@ Région `francecentral`, 4 VM `Standard_B1s` sous Ubuntu 24.04.
 | 0 | VM avec application et base, accessible depuis Internet | API accessible sur le port 80. **La base n'est jamais exposée** (voir Sécurité) |
 | 1 | Mises à jour automatisées avec Ansible | `ansible/site.yml`, idempotent. Mise à jour d'une VM à la fois (`serial: 1`) |
 | 2 | Terraform + Ansible, déploiement en une commande | `./scripts/deploy.sh` (environ 7 min depuis un compte vide) |
-| 3 | 1 LB, 2 VM applicatives, une base commune | Architecture ci-dessus, 14 objets gérés par Terraform |
-| 4 | Pipeline CI/CD | **CI** : GitHub Actions, 5 jobs. **CD** : voir « Limites » |
+| 3 | 1 LB, 2 VM applicatives, une base commune | Architecture ci-dessus, 16 objets gérés par Terraform |
+| 4 | Pipeline CI/CD | **CI** : GitHub Actions, 5 jobs. **CD** : runner auto-hébergé `vm-ops`, déploiement automatique après chaque CI verte sur `main` |
 
 ## Démarrage
 
@@ -56,7 +56,7 @@ Tests locaux de l'API : `pip install -r requirements-dev.txt && pytest -q`.
 | `app/` | API FastAPI (`/health`, `/info`, `/items`) |
 | `tests/` | Tests unitaires (base simulée) |
 | `db/migrations/` | Migrations SQL versionnées |
-| `infra/` | Terraform : réseau, pare-feu, 4 VM |
+| `infra/` | Terraform : réseau, pare-feu, 5 VM |
 | `ansible/` | Playbook `site.yml` et variables |
 | `scripts/` | `deploy.sh`, `destroy.sh`, `inventory.sh` |
 | `.github/workflows/ci.yml` | Pipeline CI |
@@ -86,12 +86,28 @@ Permissions du jeton limitées à la lecture. Les dépendances Python directes s
 
 | Test | Résultat |
 |---|---|
-| Déploiement depuis un compte vide | 14 objets Terraform, environ 7 min, sans intervention |
+| Déploiement depuis un compte vide | 16 objets Terraform, environ 7 min, sans intervention |
 | Second `deploy.sh` sur l'infra existante | Terraform sans changement, Ansible `changed=0` (idempotent) |
 | Répartition de charge | L'en-tête `X-Served-By` alterne entre `vm-app-1` et `vm-app-2` |
 | Panne d'un serveur applicatif | 8 requêtes sur 8 en `200`, le LB rejoue sur l'autre serveur |
 | Mise à jour pendant 45 requêtes continues | 45 réponses `200`, aucune erreur |
 | Base depuis Internet / depuis le LB / depuis une VM app | Bloquée / bloquée / autorisée |
+
+## Déploiement continu (niveau 4)
+
+`git push` sur `main` → CI (5 jobs) → si elle est verte, workflow **CD** sur un runner GitHub auto-hébergé `vm-ops` (10.10.1.40, sans IP publique) → `ansible-playbook site.yml` (une VM applicative à la fois) → test de bout en bout (`/info` et 2 serveurs actifs).
+
+**Pourquoi un runner auto-hébergé :** le compte Azure ne permet pas d'attribuer des rôles (pas d'OIDC GitHub → Azure) et le SSH n'est ouvert qu'à l'IP admin. Le runner contacte GitHub en sortie : aucun port entrant n'est ouvert.
+
+**Sécurité**
+- Déclenché uniquement par `workflow_run` après une CI réussie sur un push de `main` du dépôt, jamais par une PR ou un fork. Les workflows de forks exigent une approbation.
+- Aucun secret dans GitHub : le mot de passe de la base et la clé SSH restent sur `vm-ops` (0600).
+- Clé de déploiement dédiée, acceptée uniquement depuis 10.10.1.40 (`from=` dans `authorized_keys`).
+- Utilisateur `runner` sans sudo. Règles NSG limitées : 150 (SSH ops → VM) et 160 (HTTP ops → lb).
+
+**Installation du runner** : `ansible-playbook ansible/runner.yml -e runner_version=… -e runner_sha256=… -e runner_token=…` (token à usage unique, saisi masqué, archive vérifiée par SHA-256).
+
+**Preuve** : passage de 1.0.0 à 1.1.0 par un simple `git push`. Run CD de 55 s. Sonde à 1 requête/s depuis Internet : **193 requêtes, 0 échec**.
 
 ## Preuves (captures Azure et tests)
 
@@ -104,7 +120,7 @@ Permissions du jeton limitées à la lecture. Les dépendances Python directes s
 
 ## Limites connues
 
-- **CD non déclenché par GitHub** : le rôle sur l'abonnement est *Contributor*, qui ne peut pas attribuer de rôle, donc pas d'authentification OIDC pour GitHub. Le SSH étant limité à l'IP de l'admin, un runner GitHub ne peut pas joindre le LB. Le déploiement est donc automatisé de bout en bout par `deploy.sh`, lancé par l'admin. Piste : runner auto-hébergé sur une VM dédiée du réseau privé.
+- **Un seul runner CD** (`vm-ops`) : s'il tombe, le déploiement reste possible à la main avec `deploy.sh`. Piste : environnement GitHub « production » avec approbation, et runner éphémère.
 - **HTTP uniquement** : pas de HTTPS (il faudrait un nom de domaine et un certificat).
 - **Base unique** : un seul serveur PostgreSQL, sans réplication ni sauvegarde automatique.
 - **Health check passif** : nginx open source écarte un serveur après des erreurs, sans sonde active.
